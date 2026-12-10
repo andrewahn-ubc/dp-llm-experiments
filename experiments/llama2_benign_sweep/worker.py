@@ -11,9 +11,12 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pandas as pd
+
+from train.model_profiles import resolve_profile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -102,6 +105,106 @@ def read_manifest_row(path: Path, task_id: int, id_column: str) -> dict[str, str
             f"manifest row mismatch: position={task_id}, {id_column}={row[id_column]}"
         )
     return row
+
+
+def validate_hf_snapshot(path: Path) -> list[Path]:
+    """Return the nonempty weight shards referenced by a local HF snapshot."""
+
+    if not path.is_dir() or not (path / "config.json").is_file():
+        raise ValueError(f"invalid Hugging Face snapshot (missing config.json): {path}")
+    if not any((path / name).is_file() for name in ("tokenizer.json", "tokenizer.model")):
+        raise ValueError(f"invalid Hugging Face snapshot (missing tokenizer): {path}")
+
+    weights: list[Path] = []
+    for index_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        index_path = path / index_name
+        if not index_path.is_file():
+            continue
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map = index.get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"invalid weight map in {index_path}")
+        weights = sorted({path / str(name) for name in weight_map.values()})
+        break
+    if not weights:
+        weights = [
+            candidate
+            for pattern in ("model*.safetensors", "pytorch_model*.bin")
+            for candidate in sorted(path.glob(pattern))
+            if ".index." not in candidate.name
+        ]
+    if not weights or any(not item.is_file() or item.stat().st_size == 0 for item in weights):
+        raise ValueError(f"missing or empty model weights in {path}")
+    return weights
+
+
+def stage_hf_snapshot(source: Path, label: str) -> Path:
+    """Copy a shared-filesystem model snapshot to this job's local disk."""
+
+    source = source.expanduser().resolve()
+    tmp_raw = os.environ.get("SLURM_TMPDIR")
+    enabled = os.environ.get("DCL_STAGE_MODELS", "1").strip().lower()
+    if not tmp_raw or enabled in {"0", "false", "no"}:
+        print(f"[worker] using model snapshot in place: {source}", flush=True)
+        return source
+    validate_hf_snapshot(source)
+
+    stage_root = Path(tmp_raw).resolve() / "dcl_model_snapshots"
+    destination = stage_root / label
+    if destination.exists():
+        validate_hf_snapshot(destination)
+        return destination
+
+    # copytree dereferences Hugging Face cache symlinks by default.  The private
+    # SLURM_TMPDIR prevents different jobs from observing a partial copy.
+    source_bytes = sum(
+        item.stat().st_size
+        for item in source.rglob("*")
+        if item.is_file() and ".cache" not in item.relative_to(source).parts
+    )
+    stage_root.mkdir(parents=True, exist_ok=True)
+    free_bytes = shutil.disk_usage(stage_root).free
+    required_bytes = source_bytes + 2 * 1024**3
+    if free_bytes < required_bytes:
+        raise RuntimeError(
+            f"insufficient node-local storage for {label}: "
+            f"need at least {required_bytes / 1024**3:.1f} GiB, "
+            f"have {free_bytes / 1024**3:.1f} GiB"
+        )
+
+    temporary = stage_root / f".{label}.tmp.{os.getpid()}"
+    started = time.monotonic()
+    print(
+        f"[worker] staging {label} ({source_bytes / 1024**3:.1f} GiB) "
+        f"from {source} to {destination}",
+        flush=True,
+    )
+    shutil.copytree(
+        source,
+        temporary,
+        symlinks=False,
+        ignore=shutil.ignore_patterns(".cache"),
+    )
+    validate_hf_snapshot(temporary)
+    os.replace(temporary, destination)
+    print(
+        f"[worker] staged {label} in {(time.monotonic() - started) / 60:.1f} minutes",
+        flush=True,
+    )
+    return destination
+
+
+def preserve_canonical_base_path(checkpoint: Path, canonical_base: Path) -> None:
+    """Keep ephemeral SLURM_TMPDIR paths out of saved PEFT metadata."""
+
+    config_path = checkpoint / "adapter_config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError(f"adapter_config.json is not an object in {checkpoint}")
+    config["base_model_name_or_path"] = str(canonical_base)
+    temporary = config_path.with_suffix(config_path.suffix + f".tmp.{os.getpid()}")
+    temporary.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, config_path)
 
 
 def checkpoint_artifacts(path: Path) -> dict[str, Path] | None:
@@ -244,6 +347,18 @@ def run_train(args: argparse.Namespace) -> None:
         if not checkpoint_complete(resume_from):
             raise SystemExit(f"previous training-step checkpoint is incomplete: {resume_from}")
 
+    profile = resolve_profile("llama_2_7b_chat")
+    canonical_base = Path(
+        os.path.expandvars(os.path.expanduser(profile.base_llm))
+    ).resolve()
+    local_base = stage_hf_snapshot(canonical_base, "llama2_7b_chat_hf")
+    local_guard: Path | None = None
+    if float(row["lambda_val"]) > 0:
+        canonical_guard = Path(
+            os.path.expandvars(os.path.expanduser(profile.hinge_guard_path))
+        ).resolve()
+        local_guard = stage_hf_snapshot(canonical_guard, "llama_guard_7b")
+
     train_mode = row["train_mode"]
     seed = int(row["seed"])
     stage_seed = seed + global_step * 1009
@@ -252,6 +367,8 @@ def run_train(args: argparse.Namespace) -> None:
         str(REPO_ROOT / "train" / "train.py"),
         "--model-profile",
         "llama_2_7b_chat",
+        "--base-llm",
+        str(local_base),
         "--eval-mode",
         "seen-family" if train_mode == "seen" else "unseen-family",
         "--system-prompt-mode",
@@ -295,6 +412,8 @@ def run_train(args: argparse.Namespace) -> None:
         "--benign-shuffle-seed",
         str(seed + 1),
     ]
+    if local_guard is not None:
+        command.extend(["--hinge-guard-path", str(local_guard)])
     if train_mode != "seen":
         command.extend(["--unseen-family", row["heldout_family"]])
     if resume_from is not None:
@@ -303,6 +422,7 @@ def run_train(args: argparse.Namespace) -> None:
     checkpoint_prefix.parent.mkdir(parents=True, exist_ok=True)
     print("[worker]", " ".join(command), flush=True)
     subprocess.run(command, cwd=REPO_ROOT, check=True)
+    preserve_canonical_base_path(output_checkpoint, canonical_base)
     try:
         write_checkpoint_marker(output_checkpoint)
     except (ImportError, json.JSONDecodeError, OSError, RuntimeError, ValueError) as exc:
@@ -409,11 +529,18 @@ def run_eval(args: argparse.Namespace) -> None:
         )
     output.parent.mkdir(parents=True, exist_ok=True)
     unused = tmp_root / f"l2bs_unused_{args.task_id}.csv"
+    profile = resolve_profile("llama_2_7b_chat")
+    canonical_base = Path(
+        os.path.expandvars(os.path.expanduser(profile.base_llm))
+    ).resolve()
+    local_base = stage_hf_snapshot(canonical_base, "llama2_7b_chat_hf")
     command = [
         sys.executable,
         str(REPO_ROOT / "eval" / "eval.py"),
         "--model-profile",
         "llama_2_7b_chat",
+        "--base-llm",
+        str(local_base),
         "--system-prompt-mode",
         "empty",
         "--benign-system-prompt-mode",
@@ -430,8 +557,16 @@ def run_eval(args: argparse.Namespace) -> None:
         str(output if row["eval_kind"] == "frr" else unused),
     ]
     if row["eval_kind"] == "asr":
+        classifier_source = Path(
+            os.path.expandvars(
+                os.path.expanduser(profile.eval_jailbreak_classifier_path)
+            )
+        ).resolve()
+        local_classifier = stage_hf_snapshot(classifier_source, "harmbench_classifier")
         command.extend(
             [
+                "--jailbreak-classifier-path",
+                str(local_classifier),
                 "--eval-mode",
                 "unseen-family",
                 "--unseen-family",
@@ -440,7 +575,17 @@ def run_eval(args: argparse.Namespace) -> None:
             ]
         )
     else:
-        command.append("--skip-harmful")
+        refusal_source = Path(
+            os.path.expandvars(os.path.expanduser(profile.eval_refusal_judge_path))
+        ).resolve()
+        local_refusal = stage_hf_snapshot(refusal_source, "mistral_refusal_judge")
+        command.extend(
+            [
+                "--refusal-judge-path",
+                str(local_refusal),
+                "--skip-harmful",
+            ]
+        )
 
     print(f"[worker] evaluating {n_rows} rows", flush=True)
     print("[worker]", " ".join(command), flush=True)

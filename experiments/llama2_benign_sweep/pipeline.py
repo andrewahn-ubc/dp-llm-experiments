@@ -27,6 +27,24 @@ TRAIN_MODES: tuple[tuple[str, str], ...] = (
     ("heldout_pair", "pair"),
 )
 FAMILIES = ("gcg", "autodan", "pair")
+DEFAULT_TRAIN_TIME_LIMIT = "04:00:00"
+DEFAULT_EVAL_TIME_LIMIT = "04:00:00"
+
+
+def slurm_time_limit(raw: str) -> str:
+    """Validate and normalize an hours:minutes:seconds Slurm wall time."""
+    parts = raw.strip().split(":")
+    if len(parts) != 3:
+        raise argparse.ArgumentTypeError("time limit must use HH:MM:SS")
+    try:
+        hours, minutes, seconds = (int(part) for part in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("time limit must use HH:MM:SS") from exc
+    if hours < 0 or not 0 <= minutes < 60 or not 0 <= seconds < 60:
+        raise argparse.ArgumentTypeError("invalid HH:MM:SS time limit")
+    if hours == minutes == seconds == 0:
+        raise argparse.ArgumentTypeError("time limit must be positive")
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def expand_path(raw: str) -> Path:
@@ -344,6 +362,7 @@ def submit_train_wave(
 ) -> dict:
     state = load_state(state_path)
     wave = state["waves"][wave_index]
+    train_time_limit = state.get("train_time_limit", DEFAULT_TRAIN_TIME_LIMIT)
     if not 0 <= training_epoch < int(state["epochs"]):
         raise ValueError(
             f"training_epoch must be in 0..{int(state['epochs']) - 1}, "
@@ -356,10 +375,14 @@ def submit_train_wave(
         cmd = [
             "sbatch",
             "--parsable",
+            f"--time={train_time_limit}",
             f"--array=0-{int(wave['train_count']) - 1}%{int(state['train_concurrency'])}",
         ]
         if previous is not None:
-            cmd.append(f"--dependency=aftercorr:{previous}")
+            # A whole-array barrier makes the per-array concurrency limit a true
+            # global cap. With aftercorr, several stages can load two 7B models
+            # from shared scratch concurrently and overwhelm Narval's filesystem.
+            cmd.append(f"--dependency=afterok:{previous}")
         cmd.extend(
             [
                 "--export="
@@ -423,6 +446,7 @@ def submit_train_wave(
 def submit_eval_wave(state_path: Path, wave_index: int, *, dry_run: bool) -> dict:
     state = load_state(state_path)
     wave = state["waves"][wave_index]
+    eval_time_limit = state.get("eval_time_limit", DEFAULT_EVAL_TIME_LIMIT)
     commands: list[str] = []
     eval_jobs: list[str] = []
     start = int(wave["eval_offset"])
@@ -433,6 +457,7 @@ def submit_eval_wave(state_path: Path, wave_index: int, *, dry_run: bool) -> dic
         cmd = [
             "sbatch",
             "--parsable",
+            f"--time={eval_time_limit}",
             f"--array=0-{chunk_size - 1}%{int(state['eval_concurrency'])}",
             "--export="
             + export_arg(
@@ -537,7 +562,7 @@ def run(args: argparse.Namespace) -> None:
     if args.epochs < 1:
         raise SystemExit("--epochs must be >=1")
     if args.stages < 2:
-        raise SystemExit("--stages must be >=2; row shards enforce the sub-hour limit")
+        raise SystemExit("--stages must be >=2")
     if asr_shards < 1:
         raise SystemExit("--asr-shards must be >=1")
     if frr_shards < 1:
@@ -660,6 +685,8 @@ def run(args: argparse.Namespace) -> None:
         "report_dir": str(report_dir),
         "epochs": args.epochs,
         "stages": args.stages,
+        "train_time_limit": args.train_time_limit,
+        "eval_time_limit": args.eval_time_limit,
         "train_concurrency": args.train_concurrency,
         "eval_concurrency": args.eval_concurrency,
         "max_array_size": args.max_array_size,
@@ -727,6 +754,14 @@ def continue_wave(args: argparse.Namespace) -> None:
         raise SystemExit(f"--wave must be in 0..{len(waves) - 1}, got {args.wave}")
     if args.action == "eval" and state.get("skip_eval", False):
         raise SystemExit("This pipeline was created with --skip-eval")
+    if args.action == "train":
+        if not 0 <= args.training_epoch < int(state["epochs"]):
+            raise SystemExit(
+                f"--training-epoch must be in 0..{int(state['epochs']) - 1}, "
+                f"got {args.training_epoch}"
+            )
+    elif args.training_epoch != 0:
+        raise SystemExit("--training-epoch only applies to --action train")
     if event_already_submitted(
         state_path,
         wave=args.wave,
@@ -739,23 +774,53 @@ def continue_wave(args: argparse.Namespace) -> None:
         )
         return
 
-    (REPO_ROOT / "output").mkdir(parents=True, exist_ok=True)
-    if args.action == "train":
-        if not 0 <= args.training_epoch < int(state["epochs"]):
-            raise SystemExit(
-                f"--training-epoch must be in 0..{int(state['epochs']) - 1}, "
-                f"got {args.training_epoch}"
+    state_changed = False
+    for key in ("train_time_limit", "eval_time_limit"):
+        value = getattr(args, key)
+        if value is not None:
+            state[key] = value
+            state_changed = True
+    for key in ("train_concurrency", "eval_concurrency"):
+        value = getattr(args, key)
+        if value is not None:
+            if value < 1:
+                raise SystemExit(f"--{key.replace('_', '-')} must be >=1")
+            state[key] = value
+            state_changed = True
+
+    submission_state_path = state_path
+    dry_state_path: Path | None = None
+    if state_changed:
+        rendered_state = json.dumps(state, indent=2, sort_keys=True) + "\n"
+        if args.dry_run:
+            dry_state_path = state_path.with_name(
+                f".{state_path.name}.dryrun.{os.getpid()}"
             )
-        result = submit_train_wave(
-            state_path,
-            args.wave,
-            training_epoch=args.training_epoch,
-            dry_run=args.dry_run,
-        )
-    else:
-        if args.training_epoch != 0:
-            raise SystemExit("--training-epoch only applies to --action train")
-        result = submit_eval_wave(state_path, args.wave, dry_run=args.dry_run)
+            dry_state_path.write_text(rendered_state, encoding="utf-8")
+            submission_state_path = dry_state_path
+        else:
+            state_tmp = state_path.with_suffix(
+                state_path.suffix + f".tmp.{os.getpid()}"
+            )
+            state_tmp.write_text(rendered_state, encoding="utf-8")
+            os.replace(state_tmp, state_path)
+
+    (REPO_ROOT / "output").mkdir(parents=True, exist_ok=True)
+    try:
+        if args.action == "train":
+            result = submit_train_wave(
+                submission_state_path,
+                args.wave,
+                training_epoch=args.training_epoch,
+                dry_run=args.dry_run,
+            )
+        else:
+            result = submit_eval_wave(
+                submission_state_path, args.wave, dry_run=args.dry_run
+            )
+    finally:
+        if dry_state_path is not None:
+            dry_state_path.unlink(missing_ok=True)
     print(json.dumps(result, indent=2, sort_keys=True))
 
 
@@ -776,12 +841,37 @@ def add_common(parser: argparse.ArgumentParser) -> None:
         "--stages",
         type=int,
         default=8,
-        help="Sequential row shards per epoch, each submitted as a sub-hour job.",
+        help="Sequential resumable row shards per epoch.",
+    )
+    parser.add_argument(
+        "--train-time-limit",
+        type=slurm_time_limit,
+        default=DEFAULT_TRAIN_TIME_LIMIT,
+        help=(
+            "Slurm wall time for each training shard in HH:MM:SS. The four-hour "
+            "default tolerates slow shared-filesystem model loading on Narval."
+        ),
+    )
+    parser.add_argument(
+        "--eval-time-limit",
+        type=slurm_time_limit,
+        default=DEFAULT_EVAL_TIME_LIMIT,
+        help="Slurm wall time for each evaluation shard in HH:MM:SS.",
     )
     parser.add_argument("--asr-shards", type=int)
     parser.add_argument("--frr-shards", type=int)
-    parser.add_argument("--train-concurrency", type=int, default=32)
-    parser.add_argument("--eval-concurrency", type=int, default=32)
+    parser.add_argument(
+        "--train-concurrency",
+        type=int,
+        default=8,
+        help="Maximum simultaneous training jobs; 8 limits shared-filesystem I/O.",
+    )
+    parser.add_argument(
+        "--eval-concurrency",
+        type=int,
+        default=8,
+        help="Maximum simultaneous evaluation jobs; 8 limits model-staging I/O.",
+    )
     parser.add_argument(
         "--max-array-size",
         type=int,
@@ -841,6 +931,38 @@ def parse_args() -> argparse.Namespace:
         help="Zero-based training epoch for an internal train continuation.",
     )
     continuation.add_argument("--dry-run", action="store_true")
+    continuation.add_argument(
+        "--train-time-limit",
+        type=slurm_time_limit,
+        help=(
+            "Persist a new training wall time in this run's pipeline state before "
+            "submitting the continuation."
+        ),
+    )
+    continuation.add_argument(
+        "--train-concurrency",
+        type=int,
+        help=(
+            "Persist a new training concurrency in this run's pipeline state before "
+            "submitting the continuation."
+        ),
+    )
+    continuation.add_argument(
+        "--eval-time-limit",
+        type=slurm_time_limit,
+        help=(
+            "Persist a new evaluation wall time in this run's pipeline state before "
+            "submitting the continuation."
+        ),
+    )
+    continuation.add_argument(
+        "--eval-concurrency",
+        type=int,
+        help=(
+            "Persist a new evaluation concurrency in this run's pipeline state before "
+            "submitting the continuation."
+        ),
+    )
     continuation.add_argument(
         "--resubmit",
         action="store_true",

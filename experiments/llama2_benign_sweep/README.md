@@ -119,12 +119,23 @@ This produces nested datasets:
 
 ## 3. Smoke test, then submit the sweep
 
-Every GPU job has a hard `00:55:00` wall limit. The historical Llama-2 exposure
-is preserved: five full training passes, each split into eight row-shard array
-jobs with `aftercorr` dependencies (40 sequential steps per logical model).
-Both harmful validation and FRR evaluation are split into two shards. If a
-smoke-test shard approaches 55 minutes, increase `--stages` (do not increase
-the wall time).
+GPU jobs default to a `04:00:00` wall limit because loading Llama-2 and Llama
+Guard from Narval's shared scratch filesystem can itself exceed an hour during
+I/O contention. The launcher passes this limit explicitly to every training and
+evaluation array, including arrays submitted by later controller jobs. Override
+it for a new run with `--train-time-limit HH:MM:SS` or
+`--eval-time-limit HH:MM:SS`.
+
+Before constructing a model, workers copy the required snapshots into their
+private `$SLURM_TMPDIR` and load them there. Completed checkpoints and evaluation
+shards are validated before this copy, so recovery no-ops do not stage weights.
+Training stage arrays use whole-array `afterok` barriers and default to eight
+concurrent jobs; together these changes prevent overlapping stages from causing
+a burst of large shared-filesystem reads.
+
+The historical Llama-2 exposure is preserved: five full training passes, each
+split into eight resumable row-shard array jobs (40 sequential steps per logical
+model). Both harmful validation and FRR evaluation are split into two shards.
 
 For FRR validation, `vanilla_benign` rows use `Original Prompt` and
 `adversarial_benign` rows use their `adversarial` rewrite. Every evaluation CSV
@@ -180,8 +191,8 @@ python -m experiments.llama2_benign_sweep.pipeline submit-sweep
 This submits 400 logical training runs: 100 configurations × seen training plus
 three held-out-family training modes. Each performs five passes × eight
 resumable row shards. Evaluation runs one attack family per task and produces
-per-benchmark as well as aggregate metrics. Arrays are concurrency-capped at 32
-and use allocation `def-mijungp`.
+per-benchmark as well as aggregate metrics. Training and evaluation arrays are
+concurrency-capped at 8 by default and use allocation `def-mijungp`.
 
 The complete sweep executes 16,000 training array tasks over time, but the
 launcher never queues them all at once. It partitions the sweep into five waves
@@ -218,11 +229,19 @@ python -m experiments.llama2_benign_sweep.pipeline continue-wave \
   --wave N \
   --action train \
   --training-epoch E \
+  --train-time-limit 04:00:00 \
+  --eval-time-limit 04:00:00 \
+  --train-concurrency 8 \
+  --eval-concurrency 8 \
   --resubmit
 ```
 
 Workers skip complete checkpoints and CSV shards. Recorded continuations are
 idempotent, so a requeued controller cannot silently submit a duplicate wave.
+Legacy pipeline-state files created before the wall-time setting was recorded
+automatically use the new four-hour default when resumed with updated code. The
+continuation command above also persists the safer time and concurrency settings
+in an existing run.
 
 ## 4. Sweep outputs
 

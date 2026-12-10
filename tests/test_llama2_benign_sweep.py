@@ -16,7 +16,16 @@ from experiments.llama2_benign_sweep.aggregate_results import (
     plot_per_benchmark,
 )
 from experiments.llama2_benign_sweep.configs import get_config, sweep_configs
-from experiments.llama2_benign_sweep.pipeline import build_eval_rows, build_train_rows
+from experiments.llama2_benign_sweep.pipeline import (
+    DEFAULT_EVAL_TIME_LIMIT,
+    DEFAULT_TRAIN_TIME_LIMIT,
+    build_eval_rows,
+    build_train_rows,
+    continue_wave,
+    slurm_time_limit,
+    submit_eval_wave,
+    submit_train_wave,
+)
 from experiments.llama2_benign_sweep.prepare_nectar import (
     is_near_exclusion,
     is_usable_response,
@@ -27,6 +36,7 @@ from experiments.llama2_benign_sweep.worker import (
     checkpoint_complete,
     completion_marker_valid,
     prepare_eval_shard,
+    stage_hf_snapshot,
     run_train,
     sha256_file,
     write_checkpoint_marker,
@@ -60,6 +70,107 @@ def test_sweep_has_100_unique_balanced_configs():
     assert set(regularized_beta_counts.values()) == {16}
     assert all(c.rollout_length == 3 for c in configs)
     assert all(c.stability_loss == "squared_hinge" for c in configs)
+
+
+def test_slurm_time_limits_are_validated_and_legacy_state_gets_safe_defaults(
+    tmp_path: Path, monkeypatch,
+):
+    assert slurm_time_limit("3:00:00") == "03:00:00"
+    state_path = tmp_path / "pipeline_state.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "waves": [
+                    {
+                        "train_offset": 0,
+                        "train_count": 2,
+                        "eval_offset": 0,
+                        "eval_count": 2,
+                    }
+                ],
+                "epochs": 1,
+                "stages": 2,
+                "train_concurrency": 2,
+                "eval_concurrency": 2,
+                "max_array_size": 1000,
+                "train_manifest": str(tmp_path / "train.tsv"),
+                "eval_manifest": str(tmp_path / "eval.tsv"),
+                "report_dir": str(tmp_path / "reports"),
+                "skip_eval": False,
+                "skip_report": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    train = submit_train_wave(state_path, 0, 0, dry_run=True)
+    evaluation = submit_eval_wave(state_path, 0, dry_run=True)
+    train_commands = [command for command in train["commands"] if "train_array.sh" in command]
+    eval_commands = [command for command in evaluation["commands"] if "eval_array.sh" in command]
+    assert train_commands and all(
+        f"--time={DEFAULT_TRAIN_TIME_LIMIT}" in command for command in train_commands
+    )
+    assert "--dependency=afterok:" in train_commands[1]
+    assert "--dependency=aftercorr:" not in train_commands[1]
+    assert eval_commands and all(
+        f"--time={DEFAULT_EVAL_TIME_LIMIT}" in command for command in eval_commands
+    )
+
+    continuation = argparse.Namespace(
+        state=str(state_path),
+        wave=0,
+        action="train",
+        training_epoch=0,
+        dry_run=True,
+        resubmit=True,
+        train_time_limit="05:00:00",
+        train_concurrency=3,
+        eval_time_limit="06:00:00",
+        eval_concurrency=4,
+    )
+    continue_wave(continuation)
+    unchanged = json.loads(state_path.read_text(encoding="utf-8"))
+    assert "train_time_limit" not in unchanged
+    assert "eval_time_limit" not in unchanged
+
+    job_ids = iter(("101", "102", "103"))
+
+    def fake_sbatch(command, *, dry_run, placeholder):
+        assert not dry_run
+        return next(job_ids), " ".join(command)
+
+    monkeypatch.setattr(
+        "experiments.llama2_benign_sweep.pipeline.sbatch", fake_sbatch
+    )
+    continuation.dry_run = False
+    continue_wave(continuation)
+    updated = json.loads(state_path.read_text(encoding="utf-8"))
+    assert updated["train_time_limit"] == "05:00:00"
+    assert updated["train_concurrency"] == 3
+    assert updated["eval_time_limit"] == "06:00:00"
+    assert updated["eval_concurrency"] == 4
+
+
+def test_model_staging_dereferences_hf_symlinks(tmp_path: Path, monkeypatch):
+    source = tmp_path / "shared" / "model"
+    blob = tmp_path / "shared" / "blob.safetensors"
+    source.mkdir(parents=True)
+    blob.write_bytes(b"weights")
+    (source / "config.json").write_text("{}", encoding="utf-8")
+    (source / "tokenizer.model").write_bytes(b"tokenizer")
+    (source / "model.safetensors").symlink_to(blob)
+    (source / ".cache").mkdir()
+    (source / ".cache" / "stale.incomplete").write_bytes(b"unused")
+    local_tmp = tmp_path / "local"
+    local_tmp.mkdir()
+    monkeypatch.setenv("SLURM_TMPDIR", str(local_tmp))
+    monkeypatch.setenv("DCL_STAGE_MODELS", "1")
+
+    staged = stage_hf_snapshot(source, "base")
+
+    staged_weights = staged / "model.safetensors"
+    assert staged_weights.read_bytes() == b"weights"
+    assert not staged_weights.is_symlink()
+    assert not (staged / ".cache").exists()
 
 
 def test_manifests_cover_seen_heldout_and_sharded_eval(tmp_path: Path):
@@ -233,6 +344,10 @@ def test_partial_epoch_resubmission_skips_superseded_steps(tmp_path: Path, monke
         "experiments.llama2_benign_sweep.worker.subprocess.run",
         should_not_run,
     )
+    monkeypatch.setattr(
+        "experiments.llama2_benign_sweep.worker.stage_hf_snapshot",
+        should_not_run,
+    )
     run_train(argparse.Namespace(stage=0, **base_args))
 
     def finish_missing_step(command, **_kwargs):
@@ -242,6 +357,10 @@ def test_partial_epoch_resubmission_skips_superseded_steps(tmp_path: Path, monke
     monkeypatch.setattr(
         "experiments.llama2_benign_sweep.worker.subprocess.run",
         finish_missing_step,
+    )
+    monkeypatch.setattr(
+        "experiments.llama2_benign_sweep.worker.stage_hf_snapshot",
+        lambda source, _label: source,
     )
     run_train(argparse.Namespace(stage=3, **base_args))
     assert Path(f"{prefix}_step12").is_dir()

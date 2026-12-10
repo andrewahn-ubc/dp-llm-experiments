@@ -4,7 +4,7 @@
 #SBATCH --gres=gpu:1
 #SBATCH --cpus-per-task=6
 #SBATCH --mem=48G
-#SBATCH --time=00:55:00
+#SBATCH --time=04:00:00
 #SBATCH --array=0-0
 #SBATCH --output=output/l2b_train_%A_%a.out
 
@@ -28,6 +28,7 @@ export TRANSFORMERS_CACHE="$SLURM_TMPDIR/hf_cache"
 export HF_HOME="$SLURM_TMPDIR/hf_home"
 mkdir -p "$TRANSFORMERS_CACHE" "$HF_HOME"
 unset WANDB_PROJECT || true
+export DCL_STAGE_MODELS="${DCL_STAGE_MODELS:-1}"
 
 EXTRA_ARGS=()
 if [[ "${RETAIN_INTERMEDIATE_CHECKPOINTS:-0}" == "1" ]]; then
