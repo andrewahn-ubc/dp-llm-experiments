@@ -233,6 +233,7 @@ python -m experiments.llama2_benign_sweep.pipeline continue-wave \
   --eval-time-limit 04:00:00 \
   --train-concurrency 8 \
   --eval-concurrency 8 \
+  --exclude-nodes ng11101 \
   --resubmit
 ```
 
@@ -241,7 +242,7 @@ idempotent, so a requeued controller cannot silently submit a duplicate wave.
 Legacy pipeline-state files created before the wall-time setting was recorded
 automatically use the new four-hour default when resumed with updated code. The
 continuation command above also persists the safer time and concurrency settings
-in an existing run.
+and the unhealthy-node exclusion in an existing run.
 
 ## 4. Sweep outputs
 

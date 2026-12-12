@@ -47,6 +47,14 @@ def slurm_time_limit(raw: str) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
+def slurm_node_list(raw: str) -> str:
+    """Validate a Slurm host-list expression used with --exclude."""
+    value = raw.strip()
+    if any(char.isspace() for char in value) or value.startswith("-"):
+        raise argparse.ArgumentTypeError("node list must be a Slurm host list without spaces")
+    return value
+
+
 def expand_path(raw: str) -> Path:
     return Path(os.path.expandvars(os.path.expanduser(raw))).resolve()
 
@@ -363,6 +371,7 @@ def submit_train_wave(
     state = load_state(state_path)
     wave = state["waves"][wave_index]
     train_time_limit = state.get("train_time_limit", DEFAULT_TRAIN_TIME_LIMIT)
+    exclude_nodes = state.get("exclude_nodes", "")
     if not 0 <= training_epoch < int(state["epochs"]):
         raise ValueError(
             f"training_epoch must be in 0..{int(state['epochs']) - 1}, "
@@ -376,8 +385,12 @@ def submit_train_wave(
             "sbatch",
             "--parsable",
             f"--time={train_time_limit}",
-            f"--array=0-{int(wave['train_count']) - 1}%{int(state['train_concurrency'])}",
         ]
+        if exclude_nodes:
+            cmd.append(f"--exclude={exclude_nodes}")
+        cmd.append(
+            f"--array=0-{int(wave['train_count']) - 1}%{int(state['train_concurrency'])}"
+        )
         if previous is not None:
             # A whole-array barrier makes the per-array concurrency limit a true
             # global cap. With aftercorr, several stages can load two 7B models
@@ -447,6 +460,7 @@ def submit_eval_wave(state_path: Path, wave_index: int, *, dry_run: bool) -> dic
     state = load_state(state_path)
     wave = state["waves"][wave_index]
     eval_time_limit = state.get("eval_time_limit", DEFAULT_EVAL_TIME_LIMIT)
+    exclude_nodes = state.get("exclude_nodes", "")
     commands: list[str] = []
     eval_jobs: list[str] = []
     start = int(wave["eval_offset"])
@@ -458,15 +472,21 @@ def submit_eval_wave(state_path: Path, wave_index: int, *, dry_run: bool) -> dic
             "sbatch",
             "--parsable",
             f"--time={eval_time_limit}",
-            f"--array=0-{chunk_size - 1}%{int(state['eval_concurrency'])}",
-            "--export="
-            + export_arg(
-                REPO_ROOT=REPO_ROOT,
-                MANIFEST=state["eval_manifest"],
-                TASK_OFFSET=offset,
-            ),
-            str(HERE / "eval_array.sh"),
         ]
+        if exclude_nodes:
+            cmd.append(f"--exclude={exclude_nodes}")
+        cmd.extend(
+            [
+                f"--array=0-{chunk_size - 1}%{int(state['eval_concurrency'])}",
+                "--export="
+                + export_arg(
+                    REPO_ROOT=REPO_ROOT,
+                    MANIFEST=state["eval_manifest"],
+                    TASK_OFFSET=offset,
+                ),
+                str(HERE / "eval_array.sh"),
+            ]
+        )
         eval_job, rendered = sbatch(
             cmd,
             dry_run=dry_run,
@@ -687,6 +707,7 @@ def run(args: argparse.Namespace) -> None:
         "stages": args.stages,
         "train_time_limit": args.train_time_limit,
         "eval_time_limit": args.eval_time_limit,
+        "exclude_nodes": args.exclude_nodes,
         "train_concurrency": args.train_concurrency,
         "eval_concurrency": args.eval_concurrency,
         "max_array_size": args.max_array_size,
@@ -775,7 +796,7 @@ def continue_wave(args: argparse.Namespace) -> None:
         return
 
     state_changed = False
-    for key in ("train_time_limit", "eval_time_limit"):
+    for key in ("train_time_limit", "eval_time_limit", "exclude_nodes"):
         value = getattr(args, key)
         if value is not None:
             state[key] = value
@@ -857,6 +878,12 @@ def add_common(parser: argparse.ArgumentParser) -> None:
         type=slurm_time_limit,
         default=DEFAULT_EVAL_TIME_LIMIT,
         help="Slurm wall time for each evaluation shard in HH:MM:SS.",
+    )
+    parser.add_argument(
+        "--exclude-nodes",
+        type=slurm_node_list,
+        default="",
+        help="Slurm host list to exclude from every GPU array, for example ng11101.",
     )
     parser.add_argument("--asr-shards", type=int)
     parser.add_argument("--frr-shards", type=int)
@@ -962,6 +989,11 @@ def parse_args() -> argparse.Namespace:
             "Persist a new evaluation concurrency in this run's pipeline state before "
             "submitting the continuation."
         ),
+    )
+    continuation.add_argument(
+        "--exclude-nodes",
+        type=slurm_node_list,
+        help="Persist a Slurm host list excluded from all future GPU arrays.",
     )
     continuation.add_argument(
         "--resubmit",

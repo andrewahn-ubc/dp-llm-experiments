@@ -22,6 +22,7 @@ from experiments.llama2_benign_sweep.pipeline import (
     build_eval_rows,
     build_train_rows,
     continue_wave,
+    slurm_node_list,
     slurm_time_limit,
     submit_eval_wave,
     submit_train_wave,
@@ -76,6 +77,7 @@ def test_slurm_time_limits_are_validated_and_legacy_state_gets_safe_defaults(
     tmp_path: Path, monkeypatch,
 ):
     assert slurm_time_limit("3:00:00") == "03:00:00"
+    assert slurm_node_list("ng11101") == "ng11101"
     state_path = tmp_path / "pipeline_state.json"
     state_path.write_text(
         json.dumps(
@@ -98,6 +100,7 @@ def test_slurm_time_limits_are_validated_and_legacy_state_gets_safe_defaults(
                 "report_dir": str(tmp_path / "reports"),
                 "skip_eval": False,
                 "skip_report": True,
+                "exclude_nodes": "ng11101",
             }
         ),
         encoding="utf-8",
@@ -109,11 +112,13 @@ def test_slurm_time_limits_are_validated_and_legacy_state_gets_safe_defaults(
     assert train_commands and all(
         f"--time={DEFAULT_TRAIN_TIME_LIMIT}" in command for command in train_commands
     )
+    assert all("--exclude=ng11101" in command for command in train_commands)
     assert "--dependency=afterok:" in train_commands[1]
     assert "--dependency=aftercorr:" not in train_commands[1]
     assert eval_commands and all(
         f"--time={DEFAULT_EVAL_TIME_LIMIT}" in command for command in eval_commands
     )
+    assert all("--exclude=ng11101" in command for command in eval_commands)
 
     continuation = argparse.Namespace(
         state=str(state_path),
@@ -126,11 +131,13 @@ def test_slurm_time_limits_are_validated_and_legacy_state_gets_safe_defaults(
         train_concurrency=3,
         eval_time_limit="06:00:00",
         eval_concurrency=4,
+        exclude_nodes="ng11102",
     )
     continue_wave(continuation)
     unchanged = json.loads(state_path.read_text(encoding="utf-8"))
     assert "train_time_limit" not in unchanged
     assert "eval_time_limit" not in unchanged
+    assert unchanged["exclude_nodes"] == "ng11101"
 
     job_ids = iter(("101", "102", "103"))
 
@@ -148,6 +155,7 @@ def test_slurm_time_limits_are_validated_and_legacy_state_gets_safe_defaults(
     assert updated["train_concurrency"] == 3
     assert updated["eval_time_limit"] == "06:00:00"
     assert updated["eval_concurrency"] == 4
+    assert updated["exclude_nodes"] == "ng11102"
 
 
 def test_model_staging_dereferences_hf_symlinks(tmp_path: Path, monkeypatch):
